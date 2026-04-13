@@ -18,9 +18,16 @@
 
 #![allow(dead_code)]
 
-use soroban_sdk::{Address, Env, Symbol};
+use soroban_sdk::{contracttype, Address, Env, Symbol};
 
-use crate::{ContractError, DataKey, PlatformConfig};
+use crate::exception_handling::{Error, ensure_auth, invalid_input};
+use crate::{DataKey, PlatformConfig};
+
+#[derive(Clone)]
+#[contracttype]
+enum AccessControlKey {
+    PendingDefaultAdmin,
+}
 
 // ── Role helpers ─────────────────────────────────────────────────────────────
 
@@ -61,14 +68,14 @@ pub fn get_governance(env: &Env) -> Address {
 /// # Security
 /// - `caller.require_auth()` ensures the transaction is signed by `caller`.
 /// - Emits a `paused` event so monitors can alert immediately.
-pub fn pause(env: &Env, caller: &Address) {
-    caller.require_auth();
+pub fn pause(env: &Env, caller: &Address) -> Result<(), Error> {
+    ensure_auth(env, caller)?;
 
     let pauser = get_pauser(env);
     let admin = get_default_admin(env);
 
     if *caller != pauser && *caller != admin {
-        panic!("not authorized to pause");
+        return invalid_input(env, "not authorized to pause");
     }
 
     env.storage().instance().set(&DataKey::Paused, &true);
@@ -77,6 +84,7 @@ pub fn pause(env: &Env, caller: &Address) {
         (Symbol::new(env, "access"), Symbol::new(env, "paused")),
         caller.clone(),
     );
+    Ok(())
 }
 
 /// @notice Unpause the contract.
@@ -87,12 +95,12 @@ pub fn pause(env: &Env, caller: &Address) {
 /// # Security
 /// - `caller.require_auth()` ensures the transaction is signed by `caller`.
 /// - Emits an `unpaused` event.
-pub fn unpause(env: &Env, caller: &Address) {
-    caller.require_auth();
+pub fn unpause(env: &Env, caller: &Address) -> Result<(), Error> {
+    ensure_auth(env, caller)?;
 
     let admin = get_default_admin(env);
     if *caller != admin {
-        panic!("only DEFAULT_ADMIN_ROLE can unpause");
+        return invalid_input(env, "only DEFAULT_ADMIN_ROLE can unpause");
     }
 
     env.storage().instance().set(&DataKey::Paused, &false);
@@ -101,6 +109,7 @@ pub fn unpause(env: &Env, caller: &Address) {
         (Symbol::new(env, "access"), Symbol::new(env, "unpaused")),
         caller.clone(),
     );
+    Ok(())
 }
 
 /// @notice Panics if the contract is currently paused.
@@ -222,4 +231,89 @@ pub fn transfer_pauser(env: &Env, caller: &Address, new_pauser: &Address) {
         ),
         (caller.clone(), new_pauser.clone()),
     );
+}
+
+/// @notice Proposes a new `DEFAULT_ADMIN_ROLE` in a two-step handoff.
+/// @dev    Only current admin can propose. New admin must call
+///         `accept_default_admin_role` to complete transfer.
+pub fn propose_default_admin_transfer(env: &Env, caller: &Address, pending_admin: &Address) {
+    caller.require_auth();
+
+    let admin = get_default_admin(env);
+    if *caller != admin {
+        panic!("only DEFAULT_ADMIN_ROLE can propose admin transfer");
+    }
+
+    assert!(*pending_admin != admin, "pending admin must differ");
+
+    env.storage()
+        .instance()
+        .set(&AccessControlKey::PendingDefaultAdmin, pending_admin);
+
+    env.events().publish(
+        (
+            Symbol::new(env, "access"),
+            Symbol::new(env, "admin_transfer_proposed"),
+        ),
+        (caller.clone(), pending_admin.clone()),
+    );
+}
+
+/// @notice Cancels a pending admin transfer proposal.
+/// @dev    Only current admin can cancel.
+pub fn cancel_default_admin_transfer(env: &Env, caller: &Address) {
+    caller.require_auth();
+
+    let admin = get_default_admin(env);
+    if *caller != admin {
+        panic!("only DEFAULT_ADMIN_ROLE can cancel admin transfer");
+    }
+
+    env.storage()
+        .instance()
+        .remove(&AccessControlKey::PendingDefaultAdmin);
+
+    env.events().publish(
+        (
+            Symbol::new(env, "access"),
+            Symbol::new(env, "admin_transfer_cancelled"),
+        ),
+        caller.clone(),
+    );
+}
+
+/// @notice Accepts a pending admin proposal and finalizes transfer.
+/// @dev    Must be called by the exact pending admin address.
+pub fn accept_default_admin_role(env: &Env, caller: &Address) {
+    caller.require_auth();
+
+    let pending: Address = env
+        .storage()
+        .instance()
+        .get(&AccessControlKey::PendingDefaultAdmin)
+        .expect("no pending admin transfer");
+
+    if *caller != pending {
+        panic!("only pending admin can accept");
+    }
+
+    env.storage().instance().set(&DataKey::DefaultAdmin, caller);
+    env.storage()
+        .instance()
+        .remove(&AccessControlKey::PendingDefaultAdmin);
+
+    env.events().publish(
+        (
+            Symbol::new(env, "access"),
+            Symbol::new(env, "admin_transfer_accepted"),
+        ),
+        caller.clone(),
+    );
+}
+
+/// @notice Returns the pending admin, if a proposal exists.
+pub fn get_pending_default_admin(env: &Env) -> Option<Address> {
+    env.storage()
+        .instance()
+        .get(&AccessControlKey::PendingDefaultAdmin)
 }
